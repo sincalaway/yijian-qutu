@@ -32,7 +32,7 @@ async function get(url, opt = {}) {
   return r
 }
 async function text(url, opt) { const r = await get(url, opt); return { status: r.status, url: r.url, body: await r.text() } }
-async function json(url, opt) { const r = await get(url, opt); if (!r.ok) fail(`HTTP ${r.status}`); return r.json() }
+async function json(url, opt) { const r = await get(url, opt); if (!r.ok) fail(`HTTP ${r.status}（${new URL(url).pathname.split("/").slice(-2).join("/")}）`); return r.json() }
 
 // 跟随短链跳转，拿到最终地址
 async function resolve(url, ua = MOBILE_UA) {
