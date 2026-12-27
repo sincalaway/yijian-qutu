@@ -149,8 +149,18 @@ async function xiaohongshu(url) {
 }
 
 // ---------- B站 ----------
+// B站 API 有多个同源域名，机房 IP 在某个域名被 412 时换下一个
+const BILI_HOSTS = ['api.bilibili.com', 'api.biliapi.net', 'api.biliapi.com', 'api.bilibili.cn']
+async function biliJson(path, opt) {
+  let err
+  for (const h of BILI_HOSTS) {
+    try { return await json(`https://${h}${path}`, opt) } catch (e) { err = e }
+  }
+  throw err
+}
+
 async function bilibili(url) {
-  const final = await resolve(url, DESKTOP_UA)
+  const final = /BV[0-9A-Za-z]{10}|\/av\d+/i.test(url) ? url : await resolve(url, DESKTOP_UA)
   let bv = (/(BV[0-9A-Za-z]{10})/.exec(final) || [])[1]
   const av = (/\/av(\d+)/i.exec(final) || [])[1]
   if (!bv && !av) fail('没识别到 B站 BV 号')
@@ -159,23 +169,23 @@ async function bilibili(url) {
   const H = { Referer: 'https://www.bilibili.com/', Origin: 'https://www.bilibili.com', 'User-Agent': MOBILE_UA }
   // view 接口在海外/机房 IP 常被 412 风控；pagelist + playurl 不受影响，标题等信息能拿就拿
   let d = null
-  try { const v = await json(`https://api.bilibili.com/x/web-interface/view?${id}`, { headers: H }); if (v.code === 0) d = v.data } catch (e) {}
+  try { const v = await biliJson(`/x/web-interface/view?${id}`, { headers: H }); if (v.code === 0) d = v.data } catch (e) {}
   let pages = d && d.pages
   if (!pages) {
-    const pl = await json(`https://api.bilibili.com/x/player/pagelist?${id}`, { headers: H })
+    const pl = await biliJson(`/x/player/pagelist?${id}`, { headers: H })
     if (pl.code !== 0) fail(pl.message || 'B站视频不存在或已删除')
     pages = pl.data
   }
   const page = pages[p - 1] || pages[0]
   let title = d && d.title, author = d && d.owner && d.owner.name, cover = d && d.pic
   if (!title) {
-    try { const ds = await json(`https://api.bilibili.com/x/web-interface/archive/desc?${id}`, { headers: H }); title = (ds.data || '').split('\n')[0].slice(0, 80) } catch (e) {}
+    try { const ds = await biliJson(`/x/web-interface/archive/desc?${id}`, { headers: H }); title = (ds.data || '').split('\n')[0].slice(0, 80) } catch (e) {}
     if (!title || pages.length > 1) title = [title, page.part].filter(Boolean).join(' · ')
     cover = page.first_frame
   }
   const out = []
   for (const qn of [80, 64, 16]) {
-    const pu = await json(`https://api.bilibili.com/x/player/playurl?${id}&cid=${page.cid}&qn=${qn}&fnval=1&platform=html5&high_quality=1`, { headers: H })
+    const pu = await biliJson(`/x/player/playurl?${id}&cid=${page.cid}&qn=${qn}&fnval=1&platform=html5&high_quality=1`, { headers: H })
     if (pu.code !== 0) { if (!out.length && qn === 16) fail(pu.message || 'B站取流失败'); continue }
     const u = pu.data.durl && pu.data.durl[0]
     if (!u) continue
