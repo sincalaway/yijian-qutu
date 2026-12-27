@@ -9,9 +9,31 @@ const PNAME = { douyin: '抖音', tiktok: 'TikTok', kuaishou: '快手', xiaohong
 const api = (path, q) => config.PARSE_BASE + path + '?' + new URLSearchParams(q)
 const dl = (m, name) => api('/api/dl', { url: m.url, ...(m.referer ? { ref: m.referer } : {}), ...(name ? { name } : {}) })
 
+// B站会对 Cloudflare 机房 IP 返回 412；App 内（CapacitorHttp 不受跨域限制）改用本机网络直连 B站接口
+async function biliLocal(url) {
+  const bv = (/(BV[0-9A-Za-z]{10})/.exec(url) || [])[1]
+  if (!bv) throw new Error('没识别到 B站 BV 号，请用完整链接')
+  const H = { headers: { Referer: 'https://www.bilibili.com/' } }
+  const j = async u => { const r = await fetch(u, H); const x = await r.json(); if (x.code !== 0) throw new Error(x.message || 'B站接口错误'); return x.data }
+  const p = +((/[?&]p=(\d+)/.exec(url) || [])[1] || 1)
+  let d = null
+  try { d = await j(`https://api.bilibili.com/x/web-interface/view?bvid=${bv}`) } catch (e) {}
+  const pages = (d && d.pages) || await j(`https://api.bilibili.com/x/player/pagelist?bvid=${bv}`)
+  const page = pages[p - 1] || pages[0]
+  const pu = await j(`https://api.bilibili.com/x/player/playurl?bvid=${bv}&cid=${page.cid}&qn=80&fnval=1&platform=html5&high_quality=1`)
+  const u = pu.durl && pu.durl[0]
+  if (!u) throw new Error('B站没有返回可下载的视频')
+  const name = { 80: '1080P', 64: '720P', 32: '480P', 16: '360P' }[pu.quality] || ''
+  return { ok: true, platform: 'bilibili', title: (d && d.title) || page.part || bv, author: d && d.owner && d.owner.name, cover: (d && d.pic) || page.first_frame || '', videos: [{ url: u.url.replace(/^http:/, 'https:'), quality: name, referer: 'https://www.bilibili.com/' }], images: [] }
+}
+
 async function parseLink(url) {
-  const r = await fetch(api('/api/parse', { url }))
-  const j = await r.json()
+  let j
+  try { j = await (await fetch(api('/api/parse', { url }))).json() } catch (e) { j = { ok: false, error: '解析服务连接失败' } }
+  if (!j.ok && j.platform === 'bilibili' && isNative) {
+    try { return await biliLocal(url) } catch (e) { j.error = e.message }
+  }
+  if (!j.ok && j.platform === 'bilibili' && /412/.test(j.error || '')) j.error = 'B站拦截了网页版的解析服务器，请在 App 里粘贴这条链接（App 用手机网络直连解析）'
   if (!j.ok) throw Object.assign(new Error(j.error || '解析失败'), { platform: j.platform })
   return j
 }
