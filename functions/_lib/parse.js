@@ -151,20 +151,41 @@ async function xiaohongshu(url) {
 // ---------- B站 ----------
 async function bilibili(url) {
   const final = await resolve(url, DESKTOP_UA)
-  const bv = (/(BV[0-9A-Za-z]{10})/.exec(final) || [])[1]
+  let bv = (/(BV[0-9A-Za-z]{10})/.exec(final) || [])[1]
   const av = (/\/av(\d+)/i.exec(final) || [])[1]
   if (!bv && !av) fail('没识别到 B站 BV 号')
   const p = +((/[?&]p=(\d+)/.exec(final) || [])[1] || 1)
-  let cookie = ''
-  try { const f = await json('https://api.bilibili.com/x/frontend/finger/spi'); cookie = `buvid3=${f.data.b_3}; buvid4=${encodeURIComponent(f.data.b_4)}` } catch (e) {}
-  const H = { Referer: 'https://www.bilibili.com/', Cookie: cookie, Origin: 'https://www.bilibili.com' }
-  const v = await json(`https://api.bilibili.com/x/web-interface/view?${bv ? 'bvid=' + bv : 'aid=' + av}`, { headers: H })
-  if (v.code !== 0) fail(v.message || 'B站接口错误')
-  const d = v.data, page = d.pages[p - 1] || d.pages[0]
-  const pu = await json(`https://api.bilibili.com/x/player/playurl?bvid=${d.bvid}&cid=${page.cid}&qn=80&fnval=1&fourk=1&platform=html5&high_quality=1`, { headers: H })
-  if (pu.code !== 0) fail(pu.message || 'B站取流失败')
-  const u = pu.data.durl && pu.data.durl[0]
-  return { platform: 'bilibili', title: d.title, author: d.owner && d.owner.name, cover: https(d.pic), videos: u ? [{ url: https(u.url), quality: (pu.data.quality || '') + '', referer: 'https://www.bilibili.com/' }] : [], images: [] }
+  const id = bv ? 'bvid=' + bv : 'aid=' + av
+  const H = { Referer: 'https://www.bilibili.com/', Origin: 'https://www.bilibili.com', 'User-Agent': MOBILE_UA }
+  // view 接口在海外/机房 IP 常被 412 风控；pagelist + playurl 不受影响，标题等信息能拿就拿
+  let d = null
+  try { const v = await json(`https://api.bilibili.com/x/web-interface/view?${id}`, { headers: H }); if (v.code === 0) d = v.data } catch (e) {}
+  let pages = d && d.pages
+  if (!pages) {
+    const pl = await json(`https://api.bilibili.com/x/player/pagelist?${id}`, { headers: H })
+    if (pl.code !== 0) fail(pl.message || 'B站视频不存在或已删除')
+    pages = pl.data
+  }
+  const page = pages[p - 1] || pages[0]
+  let title = d && d.title, author = d && d.owner && d.owner.name, cover = d && d.pic
+  if (!title) {
+    try { const ds = await json(`https://api.bilibili.com/x/web-interface/archive/desc?${id}`, { headers: H }); title = (ds.data || '').split('\n')[0].slice(0, 80) } catch (e) {}
+    if (!title || pages.length > 1) title = [title, page.part].filter(Boolean).join(' · ')
+    cover = page.first_frame
+  }
+  const out = []
+  for (const qn of [80, 64, 16]) {
+    const pu = await json(`https://api.bilibili.com/x/player/playurl?${id}&cid=${page.cid}&qn=${qn}&fnval=1&platform=html5&high_quality=1`, { headers: H })
+    if (pu.code !== 0) { if (!out.length && qn === 16) fail(pu.message || 'B站取流失败'); continue }
+    const u = pu.data.durl && pu.data.durl[0]
+    if (!u) continue
+    const name = { 80: '1080P', 64: '720P', 32: '480P', 16: '360P' }[pu.data.quality] || String(pu.data.quality)
+    if (!out.some(o => o.quality === name)) out.push({ url: https(u.url), quality: name, referer: 'https://www.bilibili.com/' })
+    if (pu.data.quality <= qn && qn !== 80) break
+    if (pu.data.quality < qn) { /* 80 被降级，继续取低一档供选择 */ }
+  }
+  if (!out.length) fail('B站没有返回可下载的视频')
+  return { platform: 'bilibili', title: title || bv, author, cover: cover ? https(cover) : '', videos: out, images: [] }
 }
 
 // ---------- YouTube：innertube android_vr 客户端 ----------
