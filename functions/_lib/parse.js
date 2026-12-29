@@ -9,7 +9,7 @@ const PLATFORMS = [
   ['douyin', /(^|\.)(douyin\.com|iesdouyin\.com|amemv\.com)$/],
   ['tiktok', /(^|\.)tiktok\.com$/],
   ['kuaishou', /(^|\.)(kuaishou\.com|chenzhongtech\.com|gifshow\.com)$/],
-  ['xiaohongshu', /(^|\.)(xiaohongshu\.com|xhslink\.com)$/],
+  ['xiaohongshu', /(^|\.)(xiaohongshu\.com|xhslink\.com|xhslink\.cn)$/],
   ['bilibili', /(^|\.)(bilibili\.com|b23\.tv)$/],
   ['youtube', /(^|\.)(youtube\.com|youtu\.be)$/],
   ['x', /(^|\.)(x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)$/],
@@ -53,18 +53,38 @@ function meta(html, prop) {
   const m = re.exec(html); if (!m) return ''
   const c = /content=["']([^"']*)["']/i.exec(m[0]); return c ? c[1].replace(/&amp;/g, '&') : ''
 }
+// 抠出 `marker = {...}` 的对象并转成 JSON：字符串感知的括号配对 + 清洗裸 undefined / new Set / new Map
+// （思路移植自 ALLParse src/platforms/xhs/parse.ts，Apache-2.0）
+function skipStr(src, i) { for (let j = i + 1; j < src.length; j++) { if (src[j] === '\\') { j++; continue } if (src[j] === '"') return j } return src.length }
+function matchClose(src, open, o, c) {
+  let d = 0
+  for (let i = open; i < src.length; i++) {
+    const ch = src[i]
+    if (ch === '"') { i = skipStr(src, i); continue }
+    if (ch === o || (o === '{' && ch === '[')) d++
+    else if (ch === c || (c === '}' && ch === ']')) { d--; if (!d) return i }
+  }
+  return -1
+}
+function jsToJson(src) {
+  let out = ''
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]
+    if (c === '"') { const e = skipStr(src, i); out += src.slice(i, e + 1); i = e; continue }
+    if (src.startsWith('undefined', i)) { out += 'null'; i += 8; continue }
+    if (src.startsWith('new Set(', i) || src.startsWith('new Map(', i)) {
+      const close = matchClose(src, i + 7, '(', ')')
+      if (close !== -1) { const inner = src.slice(i + 8, close).trim(); out += src[i + 4] === 'S' && inner.startsWith('[') ? jsToJson(inner) : src[i + 4] === 'S' ? '[]' : '{}'; i = close; continue }
+    }
+    out += c
+  }
+  return out
+}
 function jsonAfter(html, marker) {
   const i = html.indexOf(marker); if (i < 0) return null
-  let s = html.indexOf('{', i); if (s < 0) return null
-  let depth = 0, inStr = false, esc = false
-  for (let j = s; j < html.length; j++) {
-    const c = html[j]
-    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue }
-    if (c === '"') inStr = true
-    else if (c === '{') depth++
-    else if (c === '}') { depth--; if (!depth) { const raw = html.slice(s, j + 1).replace(/:undefined([,}])/g, ':null$1'); try { return JSON.parse(raw) } catch (e) { return null } } }
-  }
-  return null
+  const s = html.indexOf('{', i); if (s < 0) return null
+  const e = matchClose(html, s, '{', '}'); if (e < 0) return null
+  try { return JSON.parse(jsToJson(html.slice(s, e + 1))) } catch (err) { return null }
 }
 
 // ---------- 抖音 ----------
@@ -125,26 +145,53 @@ async function kuaishou(url) {
 }
 
 // ---------- 小红书 ----------
+const XHS_HEADERS = { 'User-Agent': DESKTOP_UA, Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9' }
 async function xiaohongshu(url) {
-  const final = await resolve(url, DESKTOP_UA)
-  const { body } = await text(final, { headers: { 'User-Agent': DESKTOP_UA, Referer: 'https://www.xiaohongshu.com/' } })
-  const st = jsonAfter(body, 'window.__INITIAL_STATE__')
-  let note = null
-  if (st && st.note && st.note.noteDetailMap) for (const v of Object.values(st.note.noteDetailMap)) if (v && v.note && v.note.noteId) note = v.note
-  if (!note) {
-    const v = (/"masterUrl":"([^"]+)"/.exec(body) || [])[1]
-    if (v) return { platform: 'xiaohongshu', title: meta(body, 'og:title'), cover: meta(body, 'og:image'), videos: [{ url: unesc(v), referer: 'https://www.xiaohongshu.com/' }], images: [] }
-    fail('小红书没有返回笔记内容（请用 App「复制链接」得到的完整链接）')
+  let final = url
+  if (/xhslink\.(com|cn)/.test(new URL(url).hostname)) {
+    const r = await fetch(url, { redirect: 'manual', headers: XHS_HEADERS })
+    final = new URL(r.headers.get('location') || fail('小红书短链没有跳转地址'), url).href
   }
-  const out = { platform: 'xiaohongshu', title: note.title || note.desc, author: note.user && note.user.nickname, videos: [], images: [] }
-  const st2 = note.video && note.video.media && note.video.media.stream
-  if (st2) {
-    const list = [].concat(st2.h265 || [], st2.h264 || []).filter(x => x.masterUrl)
-    list.sort((a, b) => (b.height || 0) - (a.height || 0))
-    for (const x of list.slice(0, 2)) out.videos.push({ url: https(x.masterUrl), quality: x.height ? x.height + 'p' : '', referer: 'https://www.xiaohongshu.com/' })
+  const id = (/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/.exec(final) || [])[1]
+  if (!id) fail('没识别到小红书笔记 ID')
+  const tok = new URL(final).searchParams.get('xsec_token')
+  // xsec_token 和 xsec_source 必须原样保留（去掉 xsec_source 会 404）
+  const fu = new URL(final)
+  const target = /xiaohongshu\.com$/.test(fu.hostname) && tok ? fu.href : `https://www.xiaohongshu.com/explore/${id}` + (tok ? `?xsec_token=${encodeURIComponent(tok)}&xsec_source=pc_share` : '')
+  let html = ''
+  for (let t = 0; t < 2 && !html; t++) {
+    const r = await fetch(target, { redirect: 'manual', headers: XHS_HEADERS })
+    if (r.status >= 300) {
+      const loc = r.headers.get('location') || ''
+      if (loc.includes('300012')) fail('小红书风控拦截了服务器 IP（error 300012）')
+      if (loc.includes('300031')) fail('笔记链接已失效（xsec_token 过期），请重新复制分享链接')
+      if (t) fail(tok ? '小红书登录墙拦截' : '小红书需要带 xsec_token 的完整链接：请用 App「分享 → 复制链接」')
+      continue
+    }
+    html = await r.text()
   }
-  if (!out.videos.length) out.images = (note.imageList || []).map(im => ({ url: https(im.urlDefault || im.url), referer: 'https://www.xiaohongshu.com/' }))
-  out.cover = note.imageList && note.imageList[0] && https(note.imageList[0].urlDefault)
+  const st = jsonAfter(html, 'window.__INITIAL_STATE__')
+  const ent = st && st.note && st.note.noteDetailMap && st.note.noteDetailMap[id]
+  const note = ent && ent.note
+  if (!note || !note.noteId) {
+    if (/website-login|300012|IP at risk|安全限制/.test(html)) fail('小红书风控拦截了服务器 IP')
+    fail('小红书没有返回笔记内容（可能被删或需要登录）')
+  }
+  const best = im => { const l = im.infoList || []; return https((l.find(x => x.imageScene === 'WB_DFT') || l[0] || {}).url || im.urlDefault || im.url) }
+  const out = { platform: 'xiaohongshu', title: note.title || (note.desc || '').split('\n')[0], author: note.user && note.user.nickname, cover: note.imageList && note.imageList[0] ? best(note.imageList[0]) : '', videos: [], images: [] }
+  const sm = note.video && note.video.media && note.video.media.stream
+  if (sm) {
+    const list = [...(sm.h264 || []).map(x => [x, 2]), ...(sm.h265 || []).map(x => [x, 1]), ...(sm.av1 || []).map(x => [x, 0])].filter(([x]) => x.masterUrl)
+    list.sort((a, b) => ((b[0].width || 0) * (b[0].height || 0)) - ((a[0].width || 0) * (a[0].height || 0)) || b[1] - a[1])
+    const seen = new Set()
+    for (const [x] of list) {
+      const q = x.width && x.height ? Math.min(x.width, x.height) + 'p' : ''
+      if (seen.has(q)) continue; seen.add(q)
+      out.videos.push({ url: https(x.masterUrl), quality: q, referer: 'none' })
+      if (out.videos.length >= 3) break
+    }
+  }
+  if (!out.videos.length) out.images = (note.imageList || []).map(im => ({ url: best(im), referer: 'none' }))
   return out
 }
 
@@ -246,33 +293,55 @@ async function x(url) {
 }
 
 // ---------- Instagram ----------
-async function instagram(url) {
-  const code = (/\/(?:p|reel|reels|tv)\/([\w-]+)/.exec(url) || [])[1]
+const IG_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const IG_DOC_ID = '27128499623469141' // IG 发版会轮换；可用环境变量 IG_DOC_ID 覆盖
+async function instagram(url, opt = {}) {
+  const u = new URL(url)
+  const code = (/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/.exec(u.pathname) || [])[1]
   if (!code) fail('没识别到 Instagram 帖子')
-  const pick = node => {
-    const items = node.edge_sidecar_to_children ? node.edge_sidecar_to_children.edges.map(e => e.node) : [node]
-    const out = { platform: 'instagram', title: (((node.edge_media_to_caption || {}).edges || [])[0] || { node: {} }).node.text, author: node.owner && node.owner.username, cover: node.display_url, videos: [], images: [] }
-    for (const it of items) it.is_video && it.video_url ? out.videos.push({ url: it.video_url }) : out.images.push({ url: it.display_url })
-    return out
-  }
-  // 1) GraphQL（未登录可用的 doc_id）
+  const cap = t => (t || '').split('\n')[0].slice(0, 80)
+  let gqlErr = ''
+  // 1) 匿名 GraphQL：先取 csrftoken
   try {
+    const h = await fetch('https://www.instagram.com/', { redirect: 'manual', headers: { 'User-Agent': IG_UA, Accept: 'text/html' } })
+    const ck = (typeof h.headers.getSetCookie === 'function' ? h.headers.getSetCookie() : [h.headers.get('set-cookie') || '']).join(';')
+    const token = (/csrftoken=([^;,\s]+)/.exec(ck) || [])[1]
+    if (!token) throw new Error('没有 csrftoken')
     const r = await fetch('https://www.instagram.com/graphql/query', {
       method: 'POST',
-      headers: { 'User-Agent': DESKTOP_UA, 'Content-Type': 'application/x-www-form-urlencoded', 'X-IG-App-ID': '936619743392459', 'X-FB-LSD': 'AVqbxe3J_YA', 'X-ASBD-ID': '129477', 'Sec-Fetch-Site': 'same-origin', Referer: `https://www.instagram.com/p/${code}/` },
-      body: new URLSearchParams({ variables: JSON.stringify({ shortcode: code, fetch_tagged_user_count: null, hoisted_comment_id: null, hoisted_reply_id: null }), doc_id: '8845758582119845', lsd: 'AVqbxe3J_YA' })
+      headers: { 'User-Agent': IG_UA, 'Content-Type': 'application/x-www-form-urlencoded', 'X-IG-App-ID': '936619743392459', 'X-CSRFToken': token, Cookie: `csrftoken=${token}` },
+      body: new URLSearchParams({ doc_id: opt.igDocId || IG_DOC_ID, variables: JSON.stringify({ shortcode: code, __relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider: false }) })
     })
+    if (r.status === 401 || r.status === 403 || r.status === 429) throw new Error(`HTTP ${r.status}`)
     const j = await r.json()
-    const node = j && j.data && j.data.xdt_shortcode_media
-    if (node) return pick(node)
-  } catch (e) {}
-  // 2) embed 页
-  const { body } = await text(`https://www.instagram.com/p/${code}/embed/captioned/`)
-  const v = (/"video_url":"([^"]+)"/.exec(body) || /\\"video_url\\":\\"([^"\\]+(?:\\\\\/[^"\\]+)*)\\"/.exec(body) || [])[1]
-  if (v) return { platform: 'instagram', title: '', cover: meta(body, 'og:image'), videos: [{ url: unesc(v.replace(/\\\\\//g, '/')) }], images: [] }
-  const img = (/class="EmbeddedMediaImage"[^>]+src="([^"]+)"/.exec(body) || [])[1]
-  if (img) return { platform: 'instagram', title: '', videos: [], images: [{ url: img.replace(/&amp;/g, '&') }] }
-  fail('Instagram 需要登录才能查看这条内容')
+    const m = j && j.data && j.data.xdt_api__v1__media__shortcode__web_info && j.data.xdt_api__v1__media__shortcode__web_info.items && j.data.xdt_api__v1__media__shortcode__web_info.items[0]
+    if (m) {
+      const img = x => { const c = (x.image_versions2 && x.image_versions2.candidates) || []; return c.slice().sort((a, b) => (b.width || 0) - (a.width || 0))[0] }
+      const out = { platform: 'instagram', title: cap(m.caption && m.caption.text), author: m.user && m.user.username, cover: (img(m) || {}).url || '', videos: [], images: [] }
+      for (const it of (m.carousel_media && m.carousel_media.length ? m.carousel_media : [m])) {
+        const vv = (it.video_versions || []).filter(v => v.url)
+        if (vv.length) out.videos.push({ url: vv[0].url, quality: vv[0].height ? vv[0].height + 'p' : '', referer: 'none' })
+        else if (img(it)) out.images.push({ url: img(it).url, referer: 'none' })
+      }
+      if (out.videos.length || out.images.length) return out
+    }
+    throw new Error((j && j.errors && 'GraphQL errors') || '空结果')
+  } catch (e) { gqlErr = e.message }
+  // 2) embed 页内嵌 contextJSON（GraphQL 被限流时可用，免登录）
+  const seg = /\/reels?\//.test(u.pathname) ? 'reel' : 'p'
+  const r = await fetch(`https://www.instagram.com/${seg}/${code}/embed/captioned/`, { headers: { 'User-Agent': IG_UA, Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9', 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Mode': 'navigate' } })
+  const html = await r.text()
+  let sm = null
+  const cm = /"contextJSON":"((?:\\.|[^"\\])*)"/.exec(html)
+  if (cm) { try { sm = JSON.parse(JSON.parse(`"${cm[1]}"`)).gql_data.shortcode_media } catch (e) {} }
+  if (sm) {
+    const items = sm.edge_sidecar_to_children ? sm.edge_sidecar_to_children.edges.map(e => e.node) : [sm]
+    const out = { platform: 'instagram', title: cap((((sm.edge_media_to_caption || {}).edges || [])[0] || { node: {} }).node.text), author: sm.owner && sm.owner.username, cover: sm.display_url, videos: [], images: [] }
+    for (const it of items) it.is_video && it.video_url ? out.videos.push({ url: it.video_url, referer: 'none' }) : it.display_url && out.images.push({ url: it.display_url, referer: 'none' })
+    if (out.videos.length || out.images.length) return out
+  }
+  if (/Post isn['’]t available|this page isn['’]t available/i.test(html)) fail('Instagram 作品不存在或已删除')
+  fail(`Instagram 拒绝了匿名访问（${gqlErr || 'embed 无数据'}），可能是服务器 IP 被限流`)
 }
 
 // ---------- Facebook ----------
@@ -310,11 +379,11 @@ async function generic(url) {
 
 const HANDLERS = { douyin, tiktok: u => tikwm(u), kuaishou, xiaohongshu, bilibili, youtube, x, instagram, facebook, generic }
 
-export async function parse(url) {
+export async function parse(url, opt = {}) {
   const platform = detect(url)
   if (!platform) throw new ParseError('链接格式不对')
   try {
-    const r = await HANDLERS[platform](url)
+    const r = await HANDLERS[platform](url, opt)
     if (!r.videos.length && !r.images.length) throw new ParseError('没有找到可下载的内容')
     return r
   } catch (e) {

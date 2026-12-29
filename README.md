@@ -102,3 +102,19 @@ capacitor.config.json
 - 做法：遮罩按连通区域拆块，大块再切成 ≤384px，每块取 512 左右的周边画面原分辨率送进模型，结果只按羽化后的遮罩贴回。
 - APK 内置模型，离线可用；网页版首次使用下载一次（优先同站 `models/`，失败再走 Hugging Face），之后存进浏览器缓存。
 - 模型和运行时不入库：本地运行 `npm run fetch:ai` 下载，CI 构建前会自动下载。
+
+## 粘贴链接解析视频
+
+`functions/` 是 Cloudflare Pages Functions：`/api/parse?url=` 解析分享链接，`/api/dl?url=` 中转下载（只放行白名单 CDN）。
+内置解析覆盖抖音、快手、小红书、B站、X、Instagram、Facebook、YouTube、TikTok，其中小红书/Instagram 的取数方式参考了 [ALLParse](https://github.com/hey-yx/ALLParse)（Apache-2.0）。
+
+部分平台会拦截 Cloudflare 机房 IP（B站 412、小红书只对国内网络返回笔记、Instagram/TikTok 按 IP 限流）。
+可以在自己的服务器（国内或干净的海外 IP）上用 Docker 部署 ALLParse，然后在 Cloudflare Pages → 设置 → 环境变量里配置：
+
+| 变量 | 说明 |
+|---|---|
+| `ALLPARSE_BASE` | ALLParse 地址，如 `https://parse.example.com` |
+| `ALLPARSE_KEY` | ALLParse 管理台里创建的 API Key（`parse:read`，需要中转下载再加 `media:proxy`） |
+| `IG_DOC_ID` | 可选，Instagram GraphQL doc_id 轮换后覆盖 |
+
+内置解析失败时会自动交给 ALLParse；它返回的 `/media` 中转链接也会被 `/api/dl` 放行。
